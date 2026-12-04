@@ -885,8 +885,37 @@ let ACCT = "";
 let BASE_TUNNEL = "";
 let OVERRIDE_TUNNEL = "";
 let LEGACY_SECRET = "";
-let TEAM_TOKEN = (() => { try { return (localStorage.getItem("tk_pick_team_token") || "").trim(); } catch (e) { return ""; } })();
-let ADMIN_TOKEN = (() => { try { return (localStorage.getItem("tk_pick_admin_token") || "").trim(); } catch (e) { return ""; } })();
+function readPersistentVal(key) {
+  try {
+    const lv = (localStorage.getItem(key) || "").trim();
+    if (lv) return lv;
+  } catch (e) {}
+  try {
+    const m = document.cookie.match(new RegExp("(?:^|;\\s*)" + key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)"));
+    if (m && m[1]) {
+      const cv = decodeURIComponent(m[1]).trim();
+      if (cv) {
+        try { localStorage.setItem(key, cv); } catch (e2) {}
+        return cv;
+      }
+    }
+  } catch (e) {}
+  return "";
+}
+function writePersistentVal(key, val, days = 90) {
+  const v = String(val || "").trim();
+  try {
+    if (v) localStorage.setItem(key, v);
+    else localStorage.removeItem(key);
+  } catch (e) {}
+  try {
+    const maxAge = v ? (days * 86400) : 0;
+    const sec = location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${key}=${encodeURIComponent(v)}; Max-Age=${maxAge}; Path=/; SameSite=Lax${sec}`;
+  } catch (e) {}
+}
+let TEAM_TOKEN = readPersistentVal("tk_pick_team_token");
+let ADMIN_TOKEN = readPersistentVal("tk_pick_admin_token");
 let CURRENT_ROLE = "";
 let AUTH_STATE = { protected_accounts: ["240", "417"], allow_legacy_static_secret: true, sample_preview: false };
 let LAST_SERVER_TIME = "";
@@ -959,10 +988,15 @@ let COMM_SLIDE_COUNT = 0;
 let COMM_FORM_REF_B64S = [];
 
 function activeToken() { return ADMIN_TOKEN || TEAM_TOKEN || ""; }
-function hasAnyAuth() { return !!(activeToken() || LEGACY_SECRET || AUTH_STATE.sample_preview); }
+function hasAnyAuth() { return !!(activeToken() || LEGACY_SECRET || AUTH_STATE.authenticated || AUTH_STATE.sample_preview); }
 function authHeaders(extra) {
   const tok = activeToken();
   return tok ? Object.assign({}, extra || {}, { Authorization: "Bearer " + tok }) : Object.assign({}, extra || {});
+}
+function authFetch(url, opts) {
+  const o = Object.assign({ credentials: "include" }, opts || {});
+  o.headers = authHeaders(o.headers);
+  return fetch(url, o);
 }
 function apiUrl(pathAndQuery) {
   if (!activeToken() && LEGACY_SECRET) {
@@ -980,16 +1014,17 @@ function imgAuthUrl(pathAndQuery) {
 }
 function clearStoredTokens(scope) {
   try {
-    if (!scope || scope === "admin") { ADMIN_TOKEN = ""; localStorage.removeItem("tk_pick_admin_token"); }
-    if (!scope || scope === "team") { TEAM_TOKEN = ""; localStorage.removeItem("tk_pick_team_token"); }
+    if (!scope || scope === "admin") { ADMIN_TOKEN = ""; writePersistentVal("tk_pick_admin_token", ""); }
+    if (!scope || scope === "team") { TEAM_TOKEN = ""; writePersistentVal("tk_pick_team_token", ""); }
   } catch (e) {}
 }
 function handleAuthFailureResp(resp, data) {
   if (!resp) return false;
   if (resp.status === 401) {
+    AUTH_STATE.authenticated = false;
     clearStoredTokens("team"); clearStoredTokens("admin");
     if (data && data.reason === "legacy_secret_disabled") LEGACY_SECRET = "";
-    renderAuthGate("team", (data && data.message) || "请输入团队访问密码（记住 30 天）");
+    renderAuthGate("team", (data && data.message) || "请输入团队访问密码（记住 90 天）");
     return true;
   }
   if (resp.status === 403 && data && data.error === "need_admin_auth") {
@@ -1216,7 +1251,7 @@ async function loadCatalog(resetOffset = true) {
   const apiFilter = (CATALOG_FILTER === "paste") ? "all" : CATALOG_FILTER;
   const qUrl = apiUrl(`/api/catalog?acct=${encodeURIComponent(ACCT)}&q=${encodeURIComponent(CATALOG_QUERY)}&filter=${encodeURIComponent(apiFilter)}&limit=36&offset=${CATALOG_OFFSET}&t=${Date.now()}`);
   try {
-    const resp = await fetch(qUrl, { cache: "no-store", headers: authHeaders() });
+    const resp = await authFetch(qUrl, { cache: "no-store" });
     const data = await resp.json();
     if (handleAuthFailureResp(resp, data)) return;
     if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
@@ -1989,7 +2024,7 @@ function preloadItemSlides(item) {
         const mbTxt = item.video_size_kb ? `${(Number(item.video_size_kb) / 1024).toFixed(1)} MB` : "MP4";
         if (statusEl) statusEl.textContent = `⚡ 正在预加载无损视频 (${mbTxt})...`;
         const url = apiUrl(`/raw/${encodeURIComponent(item.pid)}/${encodeURIComponent(itemVariant(item))}/${encodeURIComponent(item.video_name)}?t=${Date.now()}`);
-        const resp = await fetch(url, { cache: "no-store", headers: authHeaders() });
+        const resp = await authFetch(url, { cache: "no-store" });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         const blob = await resp.blob();
         const cleanFile = `${item.pid}_${itemVariant(item)}.mp4`.replace(/[^a-zA-Z0-9_.-]/g, "_");
@@ -2006,7 +2041,7 @@ function preloadItemSlides(item) {
         const sname = item.slide_names[i];
         if (statusEl) statusEl.textContent = `⚡ 正在预加载无损原图 (${i+1}/${item.slide_names.length})...`;
         const url = apiUrl(`/raw/${encodeURIComponent(item.pid)}/${encodeURIComponent(itemVariant(item))}/${encodeURIComponent(sname)}?t=${Date.now()}`);
-        const resp = await fetch(url, { cache: "no-store", headers: authHeaders() });
+        const resp = await authFetch(url, { cache: "no-store" });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         const blob = await resp.blob();
         files.push(new File([blob], `${item.pid}_${itemVariant(item)}_${String(i+1).padStart(2,"0")}.jpg`, { type: "image/jpeg" }));
@@ -2069,8 +2104,8 @@ async function saveAllSlides(key) {
 async function reportAction(key, action) {
   const item = getItemByKey(key); if (!item) return;
   try {
-    const resp = await fetch(apiUrl("/api/mark"), {
-      method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    const resp = await authFetch(apiUrl("/api/mark"), {
+      method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ account_key: ACCT, pid: item.pid, variant_id: item.variant_id, action })
     });
     const res = await resp.json();
@@ -2349,7 +2384,7 @@ function renderAuthGate(scope, reasonMsg) {
   const sub = document.getElementById("connSub"), root = document.getElementById("app"), isAdmin = scope === "admin";
   if (sub) sub.textContent = isAdmin ? `🛡️ ${ACCT || "精品"} 号机已锁定` : "🔐 等待输入团队访问密码";
   const titleTxt = isAdmin ? `🛡️ ${esc(ACCT)} 号机受保护 · 需管理员口令` : "🔐 请输入团队访问密码";
-  const hintTxt = reasonMsg ? esc(reasonMsg) : "首次打开输一次即可记住 30 天。";
+  const hintTxt = reasonMsg ? esc(reasonMsg) : "首次打开输一次即可记住 90 天。";
   root.innerHTML = `<div class="card">
     <div class="prod-name">${titleTxt}</div>
     <div class="help-tip" style="margin-top:8px;">${hintTxt}</div>
@@ -2365,15 +2400,16 @@ async function submitPhoneLogin(scope) {
   if (!BASE_TUNNEL) { try { BASE_TUNNEL = await resolveTunnelUrl(); } catch (e) {} }
   if (btn) btn.disabled = true;
   try {
-    const resp = await fetch(`${BASE_TUNNEL}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw, scope: scope === "admin" ? "admin" : "team", remember_days: 30 }) });
+    const resp = await fetch(`${BASE_TUNNEL}/api/auth/login`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw, scope: scope === "admin" ? "admin" : "team", remember_days: 90 }) });
     const data = await resp.json();
     if (!resp.ok || !data.ok || !data.token) { if (errEl) { errEl.style.display = "block"; errEl.textContent = data.message || data.error || "验证失败"; } return; }
     try {
-      if (data.role === "admin") { ADMIN_TOKEN = data.token; localStorage.setItem("tk_pick_admin_token", ADMIN_TOKEN); }
-      else { TEAM_TOKEN = data.token; localStorage.setItem("tk_pick_team_token", TEAM_TOKEN); }
+      if (data.role === "admin") { ADMIN_TOKEN = data.token; writePersistentVal("tk_pick_admin_token", ADMIN_TOKEN, 90); }
+      else { TEAM_TOKEN = data.token; writePersistentVal("tk_pick_team_token", TEAM_TOKEN, 90); }
     } catch (e) {}
+    AUTH_STATE.authenticated = true;
     LEGACY_SECRET = "";
-    showToast("✅ 验证通过！"); boot();
+    showToast("✅ 验证通过（已记住 90 天）！"); boot();
   } catch (err) { if (errEl) { errEl.style.display = "block"; errEl.textContent = "网络请求失败：" + (err.message || ""); } }
   finally { if (btn) btn.disabled = false; }
 }
@@ -3032,11 +3068,20 @@ async function boot() {
     if (!BASE_TUNNEL) throw new Error("服务地址为空");
 
     try {
-      const aResp = await fetch(apiUrl(`/api/auth/status?acct=${encodeURIComponent(ACCT)}&t=${Date.now()}`), { cache: "no-store", headers: authHeaders() });
+      const aResp = await authFetch(apiUrl(`/api/auth/status?acct=${encodeURIComponent(ACCT)}&t=${Date.now()}`), { cache: "no-store" });
       if (aResp.ok) {
         const aData = await aResp.json();
         AUTH_STATE = aData || AUTH_STATE;
         CURRENT_ROLE = aData.role || CURRENT_ROLE;
+        if (aData && aData.authenticated && aData.session_token) {
+          if (aData.role === "admin" && !ADMIN_TOKEN) {
+            ADMIN_TOKEN = aData.session_token;
+            writePersistentVal("tk_pick_admin_token", ADMIN_TOKEN, 90);
+          } else if (aData.role === "team" && !TEAM_TOKEN) {
+            TEAM_TOKEN = aData.session_token;
+            writePersistentVal("tk_pick_team_token", TEAM_TOKEN, 90);
+          }
+        }
       }
     } catch (e) {}
 
@@ -3047,11 +3092,11 @@ async function boot() {
 
     const protList = Array.isArray(AUTH_STATE.protected_accounts) ? AUTH_STATE.protected_accounts : ["240", "417"];
     if (!AUTH_STATE.sample_preview) {
-      if (protList.includes(ACCT) && !ADMIN_TOKEN) { renderAuthGate("admin", `🛡️ ${ACCT} 号机受保护，请输入管理员口令`); return; }
-      if (!hasAnyAuth()) { renderAuthGate("team", "🔐 请输入团队访问密码（记住 30 天）"); return; }
+      if (protList.includes(ACCT) && !ADMIN_TOKEN && CURRENT_ROLE !== "admin") { renderAuthGate("admin", `🛡️ ${ACCT} 号机受保护，请输入管理员口令`); return; }
+      if (!hasAnyAuth()) { renderAuthGate("team", "🔐 请输入团队访问密码（记住 90 天）"); return; }
     }
 
-    const qResp = await fetch(apiUrl(`/api/queue/${encodeURIComponent(ACCT)}?t=${Date.now()}`), { cache: "no-store", headers: authHeaders() });
+    const qResp = await authFetch(apiUrl(`/api/queue/${encodeURIComponent(ACCT)}?t=${Date.now()}`), { cache: "no-store" });
     const qData = await qResp.json();
     if (handleAuthFailureResp(qResp, qData)) return;
 
